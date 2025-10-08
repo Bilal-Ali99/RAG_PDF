@@ -164,6 +164,74 @@ def create_chunks(pdf_data, chunk_size=800, chunk_overlap=80):
     return all_chunks
 
 
+def generate_embeddings(chunks):
+    """
+    Generates embeddings for text chunks using HuggingFace model.
+    
+    Args:
+        chunks (list): Output from create_chunks() function
+                      List of dictionaries with 'text' and 'metadata' keys
+        
+    Returns:
+        list: List of dictionaries containing chunks with embeddings
+              Format: [
+                  {
+                      'text': 'chunk text content',
+                      'embedding': [0.023, -0.145, ..., 0.089],  # 384 numbers
+                      'metadata': {
+                          'filename': 'file.pdf',
+                          'page_number': 1,
+                          'chunk_index': 0
+                      }
+                  }
+              ]
+        None: If chunks is None or empty
+    """
+    # Validate input
+    if not chunks:
+        print("Error: No chunks provided for embedding generation")
+        return None
+    
+    print(f"\nGenerating embeddings for {len(chunks)} chunks...")
+    
+    # Load the embedding model
+    model = load_embedding_model()
+    
+    # Extract just the text from chunks for batch processing
+    texts = [chunk['text'] for chunk in chunks]
+    
+    # Generate embeddings in batch (much faster than one-by-one)
+    try:
+        embeddings = model.encode(
+            texts,
+            batch_size=32,  # Process 32 chunks at a time
+            show_progress_bar=True,  # Show progress
+            convert_to_numpy=True  # Return as numpy array
+        )
+        
+        print(f"Embeddings generated successfully!")
+        print(f"Embedding shape: {embeddings.shape}")  # Should be (num_chunks, 384)
+        
+    except Exception as e:
+        print(f"Error generating embeddings: {str(e)}")
+        return None
+    
+    # Attach embeddings to chunks
+    chunks_with_embeddings = []
+    
+    for i, chunk in enumerate(chunks):
+        chunk_with_embedding = {
+            'text': chunk['text'],
+            'embedding': embeddings[i].tolist(),  # Convert numpy array to list
+            'metadata': chunk['metadata']
+        }
+        chunks_with_embeddings.append(chunk_with_embedding)
+    
+    print(f"Successfully created {len(chunks_with_embeddings)} chunks with embeddings")
+    
+    return chunks_with_embeddings
+
+
 # Example usage (for testing)
 if __name__ == "__main__":
     user_id = "user123"

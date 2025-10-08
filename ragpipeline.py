@@ -2,6 +2,30 @@ import os
 from pathlib import Path
 from PyPDF2 import PdfReader
 from langchain.text_splitter import RecursiveCharacterTextSplitter
+from sentence_transformers import SentenceTransformer
+import numpy as np
+
+
+# Initialize the embedding model globally (loaded once, used multiple times)
+embedding_model = None
+
+
+def load_embedding_model():
+    """
+    Loads the HuggingFace embedding model.
+    Uses lazy loading - only loads when first called.
+    
+    Returns:
+        SentenceTransformer: The loaded embedding model
+    """
+    global embedding_model
+    
+    if embedding_model is None:
+        print("Loading embedding model (all-MiniLM-L6-v2)...")
+        embedding_model = SentenceTransformer('all-MiniLM-L6-v2')
+        print("Embedding model loaded successfully!")
+    
+    return embedding_model
 
 
 def read_pdf_files(user_id):
@@ -237,30 +261,54 @@ if __name__ == "__main__":
     user_id = "user123"
     
     # Step 1: Read PDFs
+    print("="*60)
+    print("STEP 1: READING PDF FILES")
+    print("="*60)
     pdf_data = read_pdf_files(user_id)
     
     if pdf_data:
-        print("\n" + "="*50)
-        print("PDF EXTRACTION RESULTS")
-        print("="*50)
         for doc in pdf_data:
             print(f"\nFilename: {doc['filename']}")
             print(f"Total Pages: {doc['total_pages']}")
             print(f"Content Preview: {doc['content'][:200]}...")
         
         # Step 2: Create chunks
-        print("\n" + "="*50)
-        print("CHUNKING RESULTS")
-        print("="*50)
+        print("\n" + "="*60)
+        print("STEP 2: CREATING CHUNKS")
+        print("="*60)
         chunks = create_chunks(pdf_data)
         
         if chunks:
-            # Display first 3 chunks as example
-            for i, chunk in enumerate(chunks[:3]):
+            # Display first 2 chunks as example
+            print(f"\nShowing first 2 chunks:")
+            for i, chunk in enumerate(chunks[:2]):
                 print(f"\n--- Chunk {i+1} ---")
                 print(f"Filename: {chunk['metadata']['filename']}")
                 print(f"Page: {chunk['metadata']['page_number']}")
                 print(f"Chunk Index: {chunk['metadata']['chunk_index']}")
                 print(f"Text Preview: {chunk['text'][:150]}...")
+            
+            # Step 3: Generate embeddings
+            print("\n" + "="*60)
+            print("STEP 3: GENERATING EMBEDDINGS")
+            print("="*60)
+            embeddings_data = generate_embeddings(chunks)
+            
+            if embeddings_data:
+                # Display first embedding as example
+                print(f"\nShowing first chunk with embedding:")
+                first_chunk = embeddings_data[0]
+                print(f"Filename: {first_chunk['metadata']['filename']}")
+                print(f"Page: {first_chunk['metadata']['page_number']}")
+                print(f"Text Preview: {first_chunk['text'][:100]}...")
+                print(f"Embedding dimensions: {len(first_chunk['embedding'])}")
+                print(f"First 10 embedding values: {first_chunk['embedding'][:10]}")
+                
+                print("\n" + "="*60)
+                print("✅ PIPELINE COMPLETED SUCCESSFULLY!")
+                print("="*60)
+                print(f"Total documents processed: {len(pdf_data)}")
+                print(f"Total chunks created: {len(chunks)}")
+                print(f"Total embeddings generated: {len(embeddings_data)}")
     else:
         print("No documents processed")

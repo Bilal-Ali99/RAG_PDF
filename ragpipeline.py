@@ -4,6 +4,8 @@ from PyPDF2 import PdfReader
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 from sentence_transformers import SentenceTransformer
 import numpy as np
+import chromadb
+from chromadb.config import Settings
 
 
 # Initialize the embedding model globally (loaded once, used multiple times)
@@ -256,59 +258,232 @@ def generate_embeddings(chunks):
     return chunks_with_embeddings
 
 
-# Example usage (for testing)
+def store_in_chromadb(embeddings_data, user_id):
+    """
+    Stores embeddings and metadata in ChromaDB.
+    
+    Args:
+        embeddings_data (list): Output from generate_embeddings() function
+                               List of dicts with 'text', 'embedding', 'metadata'
+        user_id (str): User identifier for collection naming
+        
+    Returns:
+        dict: Result with success status and count
+              Format: {'success': True, 'stored_count': 10}
+        None: If storage fails
+    """
+    # Validate input
+    if not embeddings_data:
+        print("Error: No embeddings data provided")
+        return None
+    
+    print(f"\nStoring {len(embeddings_data)} embeddings in ChromaDB...")
+    
+    try:
+        # Initialize ChromaDB client (persistent storage)
+        client = chromadb.PersistentClient(path="./chroma_db")
+        
+        # Create or get collection for this user
+        collection_name = f"user_{user_id}_documents"
+        
+        # Delete collection if it exists (for fresh start)
+        # Remove this in production if you want to append data
+        try:
+            client.delete_collection(name=collection_name)
+            print(f"Deleted existing collection: {collection_name}")
+        except:
+            pass
+        
+        # Create new collection
+        collection = client.create_collection(
+            name=collection_name,
+            metadata={"description": f"Document embeddings for user {user_id}"}
+        )
+        
+        # Prepare data for ChromaDB
+        ids = []
+        embeddings = []
+        documents = []
+        metadatas = []
+        
+        for i, item in enumerate(embeddings_data):
+            # Generate unique ID for each chunk
+            chunk_id = f"{item['metadata']['filename']}_page{item['metadata']['page_number']}_chunk{item['metadata']['chunk_index']}"
+            
+            ids.append(chunk_id)
+            embeddings.append(item['embedding'])
+            documents.append(item['text'])
+            metadatas.append(item['metadata'])
+        
+        # Add to ChromaDB in batch
+        collection.add(
+            ids=ids,
+            embeddings=embeddings,
+            documents=documents,
+            metadatas=metadatas
+        )
+        
+        print(f"✅ Successfully stored {len(embeddings_data)} embeddings in ChromaDB")
+        print(f"Collection name: {collection_name}")
+        
+        return {
+            'success': True,
+            'stored_count': len(embeddings_data),
+            'collection_name': collection_name
+        }
+        
+    except Exception as e:
+        print(f"Error storing in ChromaDB: {str(e)}")
+        return None
+
+
+def process_rag_pipeline(user_id):
+    """
+    Complete RAG pipeline orchestrator.
+    Processes PDFs through all stages: Reading → Chunking → Embeddings → ChromaDB
+    
+    Args:
+        user_id (str): User identifier
+        
+    Returns:
+        dict: Result with status and detailed information
+              Format: {
+                  'success': True/False,
+                  'message': 'Description',
+                  'details': {
+                      'documents_processed': 2,
+                      'chunks_created': 45,
+                      'embeddings_generated': 45,
+                      'stored_in_chromadb': 45,
+                      'collection_name': 'user_123_documents'
+                  },
+                  'error': None or 'error message'
+              }
+    """
+    result = {
+        'success': False,
+        'message': '',
+        'details': {},
+        'error': None
+    }
+    
+    try:
+        print("\n" + "="*60)
+        print(f"Starting RAG Pipeline for user: {user_id}")
+        print("="*60)
+        
+        # Step 1: Read PDF files
+        print("\n[1/4] Reading PDF files...")
+        pdf_data = read_pdf_files(user_id)
+        
+        if not pdf_data:
+            result['error'] = f'No PDF files found for user: {user_id}'
+            result['message'] = 'PDF reading failed'
+            return result
+        
+        result['details']['documents_processed'] = len(pdf_data)
+        print(f"✅ Successfully read {len(pdf_data)} PDF document(s)")
+        
+        # Step 2: Create chunks
+        print("\n[2/4] Creating text chunks...")
+        chunks = create_chunks(pdf_data)
+        
+        if not chunks:
+            result['error'] = 'Failed to create chunks from PDF data'
+            result['message'] = 'Chunking failed'
+            return result
+        
+        result['details']['chunks_created'] = len(chunks)
+        print(f"✅ Successfully created {len(chunks)} chunks")
+        
+        # Step 3: Generate embeddings
+        print("\n[3/4] Generating embeddings...")
+        embeddings_data = generate_embeddings(chunks)
+        
+        if not embeddings_data:
+            result['error'] = 'Failed to generate embeddings'
+            result['message'] = 'Embedding generation failed'
+            return result
+        
+        result['details']['embeddings_generated'] = len(embeddings_data)
+        print(f"✅ Successfully generated {len(embeddings_data)} embeddings")
+        
+        # Step 4: Store in ChromaDB
+        print("\n[4/4] Storing in ChromaDB...")
+        storage_result = store_in_chromadb(embeddings_data, user_id)
+        
+        if not storage_result or not storage_result.get('success'):
+            result['error'] = 'Failed to store embeddings in ChromaDB'
+            result['message'] = 'ChromaDB storage failed'
+            return result
+        
+        result['details']['stored_in_chromadb'] = storage_result['stored_count']
+        result['details']['collection_name'] = storage_result['collection_name']
+        print(f"✅ Successfully stored in ChromaDB")
+        
+        # Pipeline completed successfully
+        result['success'] = True
+        result['message'] = 'RAG pipeline completed successfully'
+        
+        print("\n" + "="*60)
+        print("✅ RAG PIPELINE COMPLETED SUCCESSFULLY!")
+        print("="*60)
+        print(f"Documents processed: {result['details']['documents_processed']}")
+        print(f"Chunks created: {result['details']['chunks_created']}")
+        print(f"Embeddings generated: {result['details']['embeddings_generated']}")
+        print(f"Stored in ChromaDB: {result['details']['stored_in_chromadb']}")
+        print(f"Collection: {result['details']['collection_name']}")
+        print("="*60)
+        
+        return result
+        
+    except Exception as e:
+        result['error'] = str(e)
+        result['message'] = 'Pipeline failed with exception'
+        print(f"\n❌ Pipeline failed: {str(e)}")
+        return result
+
+
+# Example usage (for testing the complete pipeline)
 if __name__ == "__main__":
     user_id = "user123"
     
-    # Step 1: Read PDFs
-    print("="*60)
-    print("STEP 1: READING PDF FILES")
-    print("="*60)
-    pdf_data = read_pdf_files(user_id)
+    # Option 1: Run complete pipeline (RECOMMENDED)
+    print("Running complete RAG pipeline...")
+    result = process_rag_pipeline(user_id)
     
-    if pdf_data:
-        for doc in pdf_data:
-            print(f"\nFilename: {doc['filename']}")
-            print(f"Total Pages: {doc['total_pages']}")
-            print(f"Content Preview: {doc['content'][:200]}...")
-        
-        # Step 2: Create chunks
-        print("\n" + "="*60)
-        print("STEP 2: CREATING CHUNKS")
-        print("="*60)
-        chunks = create_chunks(pdf_data)
-        
-        if chunks:
-            # Display first 2 chunks as example
-            print(f"\nShowing first 2 chunks:")
-            for i, chunk in enumerate(chunks[:2]):
-                print(f"\n--- Chunk {i+1} ---")
-                print(f"Filename: {chunk['metadata']['filename']}")
-                print(f"Page: {chunk['metadata']['page_number']}")
-                print(f"Chunk Index: {chunk['metadata']['chunk_index']}")
-                print(f"Text Preview: {chunk['text'][:150]}...")
-            
-            # Step 3: Generate embeddings
-            print("\n" + "="*60)
-            print("STEP 3: GENERATING EMBEDDINGS")
-            print("="*60)
-            embeddings_data = generate_embeddings(chunks)
-            
-            if embeddings_data:
-                # Display first embedding as example
-                print(f"\nShowing first chunk with embedding:")
-                first_chunk = embeddings_data[0]
-                print(f"Filename: {first_chunk['metadata']['filename']}")
-                print(f"Page: {first_chunk['metadata']['page_number']}")
-                print(f"Text Preview: {first_chunk['text'][:100]}...")
-                print(f"Embedding dimensions: {len(first_chunk['embedding'])}")
-                print(f"First 10 embedding values: {first_chunk['embedding'][:10]}")
-                
-                print("\n" + "="*60)
-                print("✅ PIPELINE COMPLETED SUCCESSFULLY!")
-                print("="*60)
-                print(f"Total documents processed: {len(pdf_data)}")
-                print(f"Total chunks created: {len(chunks)}")
-                print(f"Total embeddings generated: {len(embeddings_data)}")
+    if result['success']:
+        print(f"\n✅ Success! {result['message']}")
+        print(f"Details: {result['details']}")
     else:
-        print("No documents processed")
+        print(f"\n❌ Failed! {result['message']}")
+        print(f"Error: {result['error']}")
+    
+    # Option 2: Run individual steps (for testing/debugging)
+    # Uncomment below if you want to test individual functions
+    """
+    print("\n" + "="*60)
+    print("Testing Individual Functions")
+    print("="*60)
+    
+    # Step 1: Read PDFs
+    pdf_data = read_pdf_files(user_id)
+    if pdf_data:
+        print(f"✅ Read {len(pdf_data)} PDF(s)")
+    
+    # Step 2: Create chunks
+    chunks = create_chunks(pdf_data)
+    if chunks:
+        print(f"✅ Created {len(chunks)} chunks")
+    
+    # Step 3: Generate embeddings
+    embeddings_data = generate_embeddings(chunks)
+    if embeddings_data:
+        print(f"✅ Generated {len(embeddings_data)} embeddings")
+        print(f"First embedding dimensions: {len(embeddings_data[0]['embedding'])}")
+    
+    # Step 4: Store in ChromaDB
+    storage_result = store_in_chromadb(embeddings_data, user_id)
+    if storage_result:
+        print(f"✅ Stored {storage_result['stored_count']} items in ChromaDB")
+    """

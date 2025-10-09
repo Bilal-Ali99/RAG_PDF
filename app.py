@@ -73,6 +73,25 @@ def health_check():
         'version': '1.0'
     }), 200
 
+@app.route('/', methods=['GET'])
+def home():
+    """Home page with API documentation"""
+    return jsonify({
+        'message': 'RAG API Server',
+        'version': '1.0',
+        'endpoints': {
+            'POST /rag': 'Ingest PDF documents',
+            'GET /health': 'Health check'
+        },
+        'usage': {
+            'ingest': {
+                'method': 'POST',
+                'url': '/rag',
+                'payload': {'user_id': 'your_user_id'}
+            }
+        }
+    }), 200
+
 
 if __name__ == '__main__':
     print("="*60)

@@ -6,11 +6,144 @@ from sentence_transformers import SentenceTransformer
 import numpy as np
 import chromadb
 from chromadb.config import Settings
+import time
+import sqlite3
+import uuid
+from datetime import datetime
 
+# ============================================================
+# USER MANAGEMENT FUNCTIONS (Phase 1)
+# ============================================================
+
+
+USER_DB_PATH = "users.db"
+
+def init_user_db():
+    """
+    Initializes the user database if it doesn't exist.
+    """
+    conn = sqlite3.connect(USER_DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id TEXT PRIMARY KEY,
+            name TEXT,
+            email TEXT,
+            preferred_model TEXT DEFAULT 'phi-3',
+            created_at TEXT
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+
+def register_user(name=None, email=None, preferred_model="phi-3"):
+    """
+    Registers a new user and stores it in the SQLite database.
+    
+    Args:
+        name (str): Optional name of the user
+        email (str): Optional email of the user
+        preferred_model (str): Default model preference
+    
+    Returns:
+        dict: {
+            'success': True,
+            'user_id': 'uuid',
+            'preferred_model': 'phi-3',
+            'created_at': 'timestamp'
+        }
+    """
+    user_id = str(uuid.uuid4())
+    created_at = datetime.now().isoformat()
+
+    conn = sqlite3.connect(USER_DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT INTO users (user_id, name, email, preferred_model, created_at)
+        VALUES (?, ?, ?, ?, ?)
+    """, (user_id, name, email, preferred_model, created_at))
+    conn.commit()
+    conn.close()
+
+    print(f"✅ Registered new user: {user_id}")
+
+    return {
+        'success': True,
+        'user_id': user_id,
+        'preferred_model': preferred_model,
+        'created_at': created_at
+    }
+
+
+def get_user_by_email(email):
+    """
+    Fetches a user from the database by email (if exists).
+    
+    Args:
+        email (str): Email address
+    
+    Returns:
+        dict or None
+    """
+    conn = sqlite3.connect(USER_DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("SELECT user_id, name, email, preferred_model, created_at FROM users WHERE email = ?", (email,))
+    row = cursor.fetchone()
+    conn.close()
+
+    if row:
+        return {
+            'user_id': row[0],
+            'name': row[1],
+            'email': row[2],
+            'preferred_model': row[3],
+            'created_at': row[4]
+        }
+    return None
+
+
+
+# ============================================================
+# GLOBAL CONFIGURATION
+# ============================================================
 
 # Initialize the embedding model globally (loaded once, used multiple times)
 embedding_model = None
 
+# Initialize LLM models globally
+llm_models = {}
+
+# Available LLM models configuration
+AVAILABLE_MODELS = {
+    "phi-3": {
+        "name": "microsoft/Phi-3-mini-4k-instruct",
+        "speed": "fast",
+        "quality": "high",
+        "ram": "4-6GB"
+    },
+    "tinyllama": {
+        "name": "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
+        "speed": "very_fast",
+        "quality": "medium",
+        "ram": "2-3GB"
+    },
+    "qwen": {
+        "name": "Qwen/Qwen2.5-3B-Instruct",
+        "speed": "fast",
+        "quality": "high",
+        "ram": "6-8GB"
+    }
+}
+
+# Query configuration
+MAX_QUERY_LENGTH = 1000  # Maximum characters in query
+MAX_DISTANCE_THRESHOLD = 1.5  # Maximum distance for relevant results
+
+
+# ============================================================
+# EMBEDDING MODEL FUNCTIONS
+# ============================================================
 
 def load_embedding_model():
     """
@@ -30,92 +163,100 @@ def load_embedding_model():
     return embedding_model
 
 
-def read_pdf_files(user_id):
+def load_llm_model(model_name="phi-3"):
     """
-    Reads all PDF files from a user's rag_doc directory.
+    Loads the specified LLM model for answering queries.
+    Uses lazy loading and caching - only loads when first called.
     
     Args:
-        user_id (str): The user identifier
+        model_name (str): Model identifier ("phi-3", "tinyllama", or "qwen")
         
     Returns:
-        list: List of dictionaries containing extracted text and metadata
-              Format: [
-                  {
-                      'filename': 'file.pdf',
-                      'content': 'extracted text',
-                      'pages': [
-                          {'page_number': 1, 'text': 'page 1 text'},
-                          {'page_number': 2, 'text': 'page 2 text'}
-                      ]
-                  }
-              ]
-        None: If directory doesn't exist or no PDFs found
+        tuple: (model, tokenizer)
     """
-    # Construct the directory path
-    rag_dir = Path(f"{user_id}/rag_doc")
+    global llm_models
     
-    # Check if directory exists
-    if not rag_dir.exists():
-        print(f"Error: Directory {rag_dir} does not exist")
-        return None
+    if model_name not in AVAILABLE_MODELS:
+        raise ValueError(f"Invalid model. Choose from: {list(AVAILABLE_MODELS.keys())}")
     
-    # Get all PDF files in the directory
-    pdf_files = list(rag_dir.glob("*.pdf"))
+    if model_name not in llm_models:
+        print(f"Loading LLM model: {model_name}...")
+        
+        from transformers import AutoTokenizer, AutoModelForCausalLM
+        import torch
+        
+        model_id = AVAILABLE_MODELS[model_name]["name"]
+        
+        tokenizer = AutoTokenizer.from_pretrained(model_id)
+        model = AutoModelForCausalLM.from_pretrained(
+            model_id,
+            torch_dtype=torch.float32,  # Use float32 for CPU
+            device_map="cpu",
+            low_cpu_mem_usage=True
+        )
+        
+        llm_models[model_name] = {
+            "model": model,
+            "tokenizer": tokenizer
+        }
+        
+        print(f"✅ {model_name} model loaded successfully!")
     
+    return llm_models[model_name]["model"], llm_models[model_name]["tokenizer"]
+
+
+# ============================================================
+# PDF READING FUNCTIONS
+# ============================================================
+
+def read_pdf_files(user_id, docs_path):
+    """
+    Reads all PDF files for a given user from their rag_docs directory.
+
+    Args:
+        user_id (str): User ID (for logging only)
+        docs_path (str): Path to user's rag_docs directory
+
+    Returns:
+        list[dict]: List of { 'filename': str, 'text': str }
+    """
+    pdf_data = []
+
+    print(f"📄 Searching for PDFs in: {docs_path}")
+
+    if not os.path.exists(docs_path):
+        print(f"⚠️ Directory not found for user {user_id}: {docs_path}")
+        return []
+
+    pdf_files = [f for f in os.listdir(docs_path) if f.endswith('.pdf')]
+
     if not pdf_files:
-        print(f"Warning: No PDF files found in {rag_dir}")
-        return None
-    
-    extracted_data = []
-    
-    # Process each PDF file
-    for pdf_path in pdf_files:
+        print(f"⚠️ No PDF files found for user {user_id} in {docs_path}")
+        return []
+
+    for pdf_file in pdf_files:
         try:
-            reader = PdfReader(pdf_path)
-            
-            # Extract text from all pages
-            pages_data = []
-            full_content = ""
-            
-            for page_num, page in enumerate(reader.pages, start=1):
-                page_text = page.extract_text()
-                pages_data.append({
-                    'page_number': page_num,
-                    'text': page_text
-                })
-                full_content += page_text + "\n"
-            
-            # Store file data with metadata
-            file_data = {
-                'filename': pdf_path.name,
-                'content': full_content.strip(),
-                'pages': pages_data,
-                'total_pages': len(reader.pages)
-            }
-            
-            extracted_data.append(file_data)
-            print(f"Successfully processed: {pdf_path.name} ({len(reader.pages)} pages)")
-            
+            file_path = os.path.join(docs_path, pdf_file)
+            reader = PdfReader(file_path)
+            text = ""
+
+            for page in reader.pages:
+                text += page.extract_text() or ""
+
+            pdf_data.append({
+                "filename": pdf_file,
+                "text": text.strip()
+            })
+            print(f"✅ Read {pdf_file} ({len(text)} characters)")
         except Exception as e:
-            print(f"Error processing {pdf_path.name}: {str(e)}")
-            continue
-    
-    return extracted_data if extracted_data else None
+            print(f"❌ Error reading {pdf_file}: {str(e)}")
+
+    return pdf_data
 
 
-# Example usage (for testing)
-if __name__ == "__main__":
-    user_id = "user123"
-    result = read_pdf_files(user_id)
-    
-    if result:
-        for doc in result:
-            print(f"\nFilename: {doc['filename']}")
-            print(f"Total Pages: {doc['total_pages']}")
-            print(f"Content Preview: {doc['content'][:200]}...")
-    else:
-        print("No documents processed")
-
+# ============================================================
+# CHUNKING FUNCTIONS
+# ============================================================
 
 def create_chunks(pdf_data, chunk_size=800, chunk_overlap=80):
     """
@@ -190,6 +331,10 @@ def create_chunks(pdf_data, chunk_size=800, chunk_overlap=80):
     return all_chunks
 
 
+# ============================================================
+# EMBEDDING FUNCTIONS
+# ============================================================
+
 def generate_embeddings(chunks):
     """
     Generates embeddings for text chunks using HuggingFace model.
@@ -258,107 +403,85 @@ def generate_embeddings(chunks):
     return chunks_with_embeddings
 
 
-def store_in_chromadb(embeddings_data, user_id):
+# ============================================================
+# CHROMADB STORAGE FUNCTIONS
+# ============================================================
+
+def store_in_chromadb(embeddings_data, user_id, chroma_path):
     """
-    Stores embeddings and metadata in ChromaDB.
-    
+    Stores embedding data in a user-specific ChromaDB collection.
+
     Args:
-        embeddings_data (list): Output from generate_embeddings() function
-                               List of dicts with 'text', 'embedding', 'metadata'
-        user_id (str): User identifier for collection naming
-        
+        embeddings_data (list[dict]): Each dict contains {'text': str, 'embedding': list, 'metadata': dict}
+        user_id (str): The user's ID
+        chroma_path (str): Path to user's ChromaDB directory
+
     Returns:
-        dict: Result with success status and count
-              Format: {'success': True, 'stored_count': 10}
-        None: If storage fails
+        dict: {'success': bool, 'stored_count': int, 'collection_name': str}
     """
-    # Validate input
-    if not embeddings_data:
-        print("Error: No embeddings data provided")
-        return None
-    
-    print(f"\nStoring {len(embeddings_data)} embeddings in ChromaDB...")
-    
     try:
-        # Initialize ChromaDB client (persistent storage)
-        client = chromadb.PersistentClient(path="./chroma_db")
-        
-        # Create or get collection for this user
+        print(f"💾 Initializing ChromaDB for user {user_id} at {chroma_path}")
+        client = chromadb.PersistentClient(path=chroma_path)
+
+        # Create or get user-specific collection
         collection_name = f"user_{user_id}_documents"
-        
-        # Delete collection if it exists (for fresh start)
-        # Remove this in production if you want to append data
-        try:
-            client.delete_collection(name=collection_name)
-            print(f"Deleted existing collection: {collection_name}")
-        except:
-            pass
-        
-        # Create new collection
-        collection = client.create_collection(
-            name=collection_name,
-            metadata={"description": f"Document embeddings for user {user_id}"}
-        )
-        
-        # Prepare data for ChromaDB
-        ids = []
-        embeddings = []
-        documents = []
-        metadatas = []
-        
-        for i, item in enumerate(embeddings_data):
-            # Generate unique ID for each chunk
-            chunk_id = f"{item['metadata']['filename']}_page{item['metadata']['page_number']}_chunk{item['metadata']['chunk_index']}"
-            
-            ids.append(chunk_id)
-            embeddings.append(item['embedding'])
-            documents.append(item['text'])
-            metadatas.append(item['metadata'])
-        
-        # Add to ChromaDB in batch
+        collection = client.get_or_create_collection(collection_name)
+
+        print(f"📚 Using collection: {collection_name}")
+
+        # Prepare data
+        documents = [item['text'] for item in embeddings_data]
+        embeddings = [item['embedding'] for item in embeddings_data]
+        metadatas = [item.get('metadata', {}) for item in embeddings_data]
+        ids = [f"{user_id}_{i}" for i in range(len(embeddings_data))]
+
+        # Insert data into Chroma
         collection.add(
-            ids=ids,
-            embeddings=embeddings,
             documents=documents,
-            metadatas=metadatas
+            embeddings=embeddings,
+            metadatas=metadatas,
+            ids=ids
         )
-        
-        print(f"✅ Successfully stored {len(embeddings_data)} embeddings in ChromaDB")
-        print(f"Collection name: {collection_name}")
-        
+
+        print(f"✅ Stored {len(embeddings_data)} embeddings in ChromaDB")
+
         return {
             'success': True,
             'stored_count': len(embeddings_data),
             'collection_name': collection_name
         }
-        
-    except Exception as e:
-        print(f"Error storing in ChromaDB: {str(e)}")
-        return None
 
+    except Exception as e:
+        print(f"❌ Error storing embeddings in ChromaDB: {str(e)}")
+        return {
+            'success': False,
+            'stored_count': 0,
+            'collection_name': f"user_{user_id}_documents",
+            'error': str(e)
+        }
+
+
+
+# ============================================================
+# RAG PIPELINE ORCHESTRATOR
+# ============================================================
+
+import os
 
 def process_rag_pipeline(user_id):
     """
     Complete RAG pipeline orchestrator.
     Processes PDFs through all stages: Reading → Chunking → Embeddings → ChromaDB
-    
+
+    Automatically creates user-specific folders for isolated data management:
+        user_data/user_<user_id>/rag_docs/
+        user_data/user_<user_id>/chromadb/
+
     Args:
         user_id (str): User identifier
-        
+
     Returns:
         dict: Result with status and detailed information
-              Format: {
-                  'success': True/False,
-                  'message': 'Description',
-                  'details': {
-                      'documents_processed': 2,
-                      'chunks_created': 45,
-                      'embeddings_generated': 45,
-                      'stored_in_chromadb': 45,
-                      'collection_name': 'user_123_documents'
-                  },
-                  'error': None or 'error message'
-              }
     """
     result = {
         'success': False,
@@ -366,77 +489,94 @@ def process_rag_pipeline(user_id):
         'details': {},
         'error': None
     }
-    
+
     try:
-        print("\n" + "="*60)
+        print("\n" + "=" * 60)
         print(f"Starting RAG Pipeline for user: {user_id}")
-        print("="*60)
-        
+        print("=" * 60)
+
+        # ================================================================
+        #  PHASE 2 ADDITION — USER-SPECIFIC FOLDER CREATION
+        # ================================================================
+        base_path = os.path.join("user_data", f"user_{user_id}")
+        docs_path = os.path.join(base_path, "rag_docs")
+        chroma_path = os.path.join(base_path, "chromadb")
+
+        os.makedirs(docs_path, exist_ok=True)
+        os.makedirs(chroma_path, exist_ok=True)
+
+        print(f"📂 Ensured folder structure exists for user {user_id}:")
+        print(f"   - Documents: {docs_path}")
+        print(f"   - ChromaDB : {chroma_path}")
+        # ================================================================
+
         # Step 1: Read PDF files
         print("\n[1/4] Reading PDF files...")
-        pdf_data = read_pdf_files(user_id)
-        
+        # ⚠️ Ensure your read_pdf_files() uses docs_path, not a static path
+        pdf_data = read_pdf_files(user_id, docs_path=docs_path)
+
         if not pdf_data:
             result['error'] = f'No PDF files found for user: {user_id}'
             result['message'] = 'PDF reading failed'
             return result
-        
+
         result['details']['documents_processed'] = len(pdf_data)
         print(f"✅ Successfully read {len(pdf_data)} PDF document(s)")
-        
+
         # Step 2: Create chunks
         print("\n[2/4] Creating text chunks...")
         chunks = create_chunks(pdf_data)
-        
+
         if not chunks:
             result['error'] = 'Failed to create chunks from PDF data'
             result['message'] = 'Chunking failed'
             return result
-        
+
         result['details']['chunks_created'] = len(chunks)
         print(f"✅ Successfully created {len(chunks)} chunks")
-        
+
         # Step 3: Generate embeddings
         print("\n[3/4] Generating embeddings...")
         embeddings_data = generate_embeddings(chunks)
-        
+
         if not embeddings_data:
             result['error'] = 'Failed to generate embeddings'
             result['message'] = 'Embedding generation failed'
             return result
-        
+
         result['details']['embeddings_generated'] = len(embeddings_data)
         print(f"✅ Successfully generated {len(embeddings_data)} embeddings")
-        
+
         # Step 4: Store in ChromaDB
         print("\n[4/4] Storing in ChromaDB...")
-        storage_result = store_in_chromadb(embeddings_data, user_id)
-        
+        # ⚠️ Pass chroma_path so each user gets their own ChromaDB folder
+        storage_result = store_in_chromadb(embeddings_data, user_id, chroma_path=chroma_path)
+
         if not storage_result or not storage_result.get('success'):
             result['error'] = 'Failed to store embeddings in ChromaDB'
             result['message'] = 'ChromaDB storage failed'
             return result
-        
+
         result['details']['stored_in_chromadb'] = storage_result['stored_count']
         result['details']['collection_name'] = storage_result['collection_name']
         print(f"✅ Successfully stored in ChromaDB")
-        
+
         # Pipeline completed successfully
         result['success'] = True
         result['message'] = 'RAG pipeline completed successfully'
-        
-        print("\n" + "="*60)
+
+        print("\n" + "=" * 60)
         print("✅ RAG PIPELINE COMPLETED SUCCESSFULLY!")
-        print("="*60)
+        print("=" * 60)
         print(f"Documents processed: {result['details']['documents_processed']}")
         print(f"Chunks created: {result['details']['chunks_created']}")
         print(f"Embeddings generated: {result['details']['embeddings_generated']}")
         print(f"Stored in ChromaDB: {result['details']['stored_in_chromadb']}")
         print(f"Collection: {result['details']['collection_name']}")
-        print("="*60)
-        
+        print("=" * 60)
+
         return result
-        
+
     except Exception as e:
         result['error'] = str(e)
         result['message'] = 'Pipeline failed with exception'
@@ -444,7 +584,218 @@ def process_rag_pipeline(user_id):
         return result
 
 
-# Example usage (for testing the complete pipeline)
+
+# ============================================================
+# QUERY FUNCTIONS
+# ============================================================
+
+def query_documents(user_id, query, model_name="phi-3", top_k=5, temperature=0.7, max_tokens=256):
+    """
+    Query the RAG system to get answers based on stored documents.
+    
+    Args:
+        user_id (str): User identifier
+        query (str): User's question
+        model_name (str): LLM model to use ("phi-3", "tinyllama", or "qwen")
+        top_k (int): Number of relevant chunks to retrieve (default: 5)
+        temperature (float): Sampling temperature for generation (default: 0.7)
+        max_tokens (int): Maximum tokens in response (default: 256)
+        
+    Returns:
+        dict: Result containing answer, sources, and metadata
+              Format: {
+                  'success': True/False,
+                  'query': 'user question',
+                  'answer': 'generated answer',
+                  'sources': [list of source documents],
+                  'metadata': {model info, timing, etc},
+                  'error': None or error message
+              }
+    """
+    start_time = time.time()
+    
+    result = {
+        'success': False,
+        'query': query,
+        'answer': None,
+        'sources': [],
+        'metadata': {},
+        'error': None
+    }
+    
+    try:
+        print("\n" + "="*60)
+        print(f"Processing Query for user: {user_id}")
+        print("="*60)
+        print(f"Query: {query}")
+        print(f"Model: {model_name}")
+        print(f"Top-K: {top_k}")
+        
+        # Step 1: Validate input
+        if not query or not query.strip():
+            result['error'] = 'Query cannot be empty'
+            return result
+        
+        if len(query) > MAX_QUERY_LENGTH:
+            result['error'] = f'Query too long. Maximum {MAX_QUERY_LENGTH} characters'
+            return result
+        
+        if model_name not in AVAILABLE_MODELS:
+            result['error'] = f'Invalid model. Choose from: {list(AVAILABLE_MODELS.keys())}'
+            return result
+        
+        # Step 2: Load user's collection from ChromaDB
+        print("\n[1/6] Loading user collection from ChromaDB...")
+        try:
+            client = chromadb.PersistentClient(path="./chroma_db")
+            collection_name = f"user_{user_id}_documents"
+            collection = client.get_collection(name=collection_name)
+            print(f"✅ Collection loaded: {collection_name}")
+        except Exception as e:
+            result['error'] = f'No documents found for user {user_id}. Please upload PDFs using /rag endpoint first.'
+            return result
+        
+        # Step 3: Generate query embedding
+        print("\n[2/6] Generating query embedding...")
+        embedding_model = load_embedding_model()
+        query_embedding = embedding_model.encode(query).tolist()
+        print(f"✅ Query embedded (384 dimensions)")
+        
+        # Step 4: Search ChromaDB for similar chunks
+        print(f"\n[3/6] Searching for top {top_k} relevant chunks...")
+        search_results = collection.query(
+            query_embeddings=[query_embedding],
+            n_results=top_k,
+            include=["documents", "metadatas", "distances"]
+        )
+        
+        documents = search_results['documents'][0]
+        metadatas = search_results['metadatas'][0]
+        distances = search_results['distances'][0]
+        
+        print(f"✅ Found {len(documents)} chunks")
+        
+        # Step 5: Check relevance of results
+        if not documents:
+            result['error'] = 'No relevant information found in your documents'
+            return result
+        
+        # Filter out very irrelevant results
+        relevant_docs = []
+        relevant_metas = []
+        relevant_distances = []
+        
+        for doc, meta, dist in zip(documents, metadatas, distances):
+            if dist <= MAX_DISTANCE_THRESHOLD:
+                relevant_docs.append(doc)
+                relevant_metas.append(meta)
+                relevant_distances.append(dist)
+        
+        if not relevant_docs:
+            result['error'] = 'No sufficiently relevant information found (all results below confidence threshold)'
+            return result
+        
+        print(f"✅ {len(relevant_docs)} chunks passed relevance threshold")
+        
+        # Step 6: Build context from retrieved chunks
+        print("\n[4/6] Building context from retrieved chunks...")
+        context_parts = []
+        sources = []
+        
+        for i, (doc, meta, dist) in enumerate(zip(relevant_docs, relevant_metas, relevant_distances)):
+            # Add source reference
+            context_parts.append(
+                f"[Source {i+1}: {meta['filename']}, Page {meta['page_number']}]\n{doc}"
+            )
+            
+            # Prepare source info for response
+            similarity_score = round(1 - (dist / 2), 2)  # Convert distance to similarity (0-1)
+            sources.append({
+                'filename': meta['filename'],
+                'page_number': meta['page_number'],
+                'chunk_index': meta.get('chunk_index', 0),
+                'similarity': similarity_score,
+                'text_preview': doc[:150] + "..." if len(doc) > 150 else doc
+            })
+        
+        context = "\n\n".join(context_parts)
+        print(f"✅ Context built from {len(relevant_docs)} chunks")
+        
+        # Step 7: Create prompt for LLM
+        print("\n[5/6] Generating answer with LLM...")
+        prompt = f"""You are a helpful assistant that answers questions based ONLY on the provided context.
+
+IMPORTANT RULES:
+1. Answer ONLY based on the context below
+2. If the answer is not in the context, say "I don't have enough information to answer this question based on the provided documents."
+3. Do not use your own knowledge or make assumptions
+4. Be concise and direct
+5. If you reference information, mention which source it came from
+
+Context:
+{context}
+
+Question: {query}
+
+Answer:"""
+        
+        # Step 8: Load LLM and generate answer
+        model, tokenizer = load_llm_model(model_name)
+        
+        inputs = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=3072)
+        
+        outputs = model.generate(
+            **inputs,
+            max_new_tokens=max_tokens,
+            temperature=temperature,
+            do_sample=True if temperature > 0 else False,
+            pad_token_id=tokenizer.eos_token_id
+        )
+        
+        full_response = tokenizer.decode(outputs[0], skip_special_tokens=True)
+        
+        # Extract only the answer part (remove the prompt)
+        answer = full_response.split("Answer:")[-1].strip()
+        
+        print(f"✅ Answer generated")
+        
+        # Step 9: Calculate metrics
+        end_time = time.time()
+        response_time = round(end_time - start_time, 2)
+        
+        # Step 10: Build response
+        result['success'] = True
+        result['answer'] = answer
+        result['sources'] = sources
+        result['metadata'] = {
+            'model_used': model_name,
+            'model_info': AVAILABLE_MODELS[model_name],
+            'chunks_retrieved': len(documents),
+            'chunks_used': len(relevant_docs),
+            'response_time_seconds': response_time,
+            'has_sufficient_context': len(relevant_docs) >= 2,
+            'top_similarity': sources[0]['similarity'] if sources else 0
+        }
+        
+        print("\n" + "="*60)
+        print("✅ QUERY COMPLETED SUCCESSFULLY!")
+        print("="*60)
+        print(f"Response time: {response_time}s")
+        print(f"Answer preview: {answer[:100]}...")
+        print("="*60)
+        
+        return result
+        
+    except Exception as e:
+        result['error'] = str(e)
+        print(f"\n❌ Query failed: {str(e)}")
+        return result
+
+
+# ============================================================
+# TESTING
+# ============================================================
+
 if __name__ == "__main__":
     user_id = "user123"
     
@@ -458,32 +809,3 @@ if __name__ == "__main__":
     else:
         print(f"\n❌ Failed! {result['message']}")
         print(f"Error: {result['error']}")
-    
-    # Option 2: Run individual steps (for testing/debugging)
-    # Uncomment below if you want to test individual functions
-    """
-    print("\n" + "="*60)
-    print("Testing Individual Functions")
-    print("="*60)
-    
-    # Step 1: Read PDFs
-    pdf_data = read_pdf_files(user_id)
-    if pdf_data:
-        print(f"✅ Read {len(pdf_data)} PDF(s)")
-    
-    # Step 2: Create chunks
-    chunks = create_chunks(pdf_data)
-    if chunks:
-        print(f"✅ Created {len(chunks)} chunks")
-    
-    # Step 3: Generate embeddings
-    embeddings_data = generate_embeddings(chunks)
-    if embeddings_data:
-        print(f"✅ Generated {len(embeddings_data)} embeddings")
-        print(f"First embedding dimensions: {len(embeddings_data[0]['embedding'])}")
-    
-    # Step 4: Store in ChromaDB
-    storage_result = store_in_chromadb(embeddings_data, user_id)
-    if storage_result:
-        print(f"✅ Stored {storage_result['stored_count']} items in ChromaDB")
-    """

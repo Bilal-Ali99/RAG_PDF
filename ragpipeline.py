@@ -25,13 +25,14 @@ def init_user_db():
         CREATE TABLE IF NOT EXISTS users (
             user_id TEXT PRIMARY KEY,
             name TEXT,
-            email TEXT,
+            email TEXT UNIQUE,
             preferred_model TEXT DEFAULT 'phi-3',
             created_at TEXT
         )
     """)
     conn.commit()
     conn.close()
+    print("✅ User database initialized")
 
 def register_user(name=None, email=None, preferred_model="phi-3"):
     user_id = str(uuid.uuid4().hex[:8])  # short 8-char id
@@ -39,23 +40,32 @@ def register_user(name=None, email=None, preferred_model="phi-3"):
 
     conn = sqlite3.connect(USER_DB_PATH)
     cursor = conn.cursor()
-    cursor.execute("""
-        INSERT INTO users (user_id, name, email, preferred_model, created_at)
-        VALUES (?, ?, ?, ?, ?)
-    """, (user_id, name, email, preferred_model, created_at))
-    conn.commit()
-    conn.close()
-
-    print(f"✅ Registered new user: {user_id}")
+    try:
+        cursor.execute("""
+            INSERT INTO users (user_id, name, email, preferred_model, created_at)
+            VALUES (?, ?, ?, ?, ?)
+        """, (user_id, name, email, preferred_model, created_at))
+        conn.commit()
+        print(f"✅ Registered new user: {user_id}")
+    except sqlite3.IntegrityError as e:
+        conn.close()
+        raise Exception(f"User with email {email} already exists")
+    finally:
+        conn.close()
 
     return {
         'success': True,
         'user_id': user_id,
+        'name': name,
+        'email': email,
         'preferred_model': preferred_model,
         'created_at': created_at
     }
 
 def get_user_by_email(email):
+    if not email:
+        return None
+    
     conn = sqlite3.connect(USER_DB_PATH)
     cursor = conn.cursor()
     cursor.execute("SELECT user_id, name, email, preferred_model, created_at FROM users WHERE email = ?", (email,))
@@ -110,29 +120,38 @@ MAX_DISTANCE_THRESHOLD = 1.5
 def load_embedding_model():
     global embedding_model
     if embedding_model is None:
-        print("Loading embedding model (all-MiniLM-L6-v2)...")
+        print("📦 Loading embedding model (all-MiniLM-L6-v2)...")
         embedding_model = SentenceTransformer('all-MiniLM-L6-v2')
-        print("Embedding model loaded successfully!")
+        print("✅ Embedding model loaded successfully!")
     return embedding_model
 
 def load_llm_model(model_name="phi-3"):
     global llm_models
     if model_name not in AVAILABLE_MODELS:
         raise ValueError(f"Invalid model. Choose from: {list(AVAILABLE_MODELS.keys())}")
+    
     if model_name not in llm_models:
-        print(f"Loading LLM model: {model_name}...")
+        print(f"📦 Loading LLM model: {model_name}...")
         from transformers import AutoTokenizer, AutoModelForCausalLM
         import torch
+        
         model_id = AVAILABLE_MODELS[model_name]["name"]
         tokenizer = AutoTokenizer.from_pretrained(model_id)
+        
+        # Set pad_token if not set
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+        
+        # Load model without device_map (doesn't require accelerate)
         model = AutoModelForCausalLM.from_pretrained(
             model_id,
             torch_dtype=torch.float32,
-            device_map="cpu",
             low_cpu_mem_usage=True
         )
+        model = model.to("cpu")  # Manually move to CPU
         llm_models[model_name] = {"model": model, "tokenizer": tokenizer}
         print(f"✅ {model_name} model loaded successfully!")
+    
     return llm_models[model_name]["model"], llm_models[model_name]["tokenizer"]
 
 # ============================================================
@@ -171,7 +190,7 @@ def read_pdf_files(user_id, docs_path=None):
 
             file_data = {
                 'filename': pdf_filename,
-                'text': full_text.strip(),        # NOTE: key is 'text' to match create_chunks
+                'text': full_text.strip(),
                 'pages': pages_data,
                 'total_pages': len(reader.pages)
             }
@@ -204,21 +223,22 @@ def create_chunks(pdf_data, chunk_size=500, overlap=50):
         text = " ".join(text.split())
 
         start = 0
-        end = chunk_size
         chunk_index = 0
         while start < len(text):
+            end = min(start + chunk_size, len(text))
             chunk_text = text[start:end]
+            
             all_chunks.append({
                 "text": chunk_text,
                 "metadata": {
                     "filename": filename,
-                    "page_number": None,      # page-level granularity is kept in metadata if desired
+                    "page_number": 0,  # Using 0 as default since we're chunking the full text
                     "chunk_index": chunk_index,
                     "total_chunks_in_page": None
                 }
             })
+            
             start += chunk_size - overlap
-            end = start + chunk_size
             chunk_index += 1
 
     print(f"✅ Created {len(all_chunks)} chunks from {len(pdf_data)} documents")
@@ -274,21 +294,21 @@ def store_in_chromadb(embeddings_data, user_id, chroma_path=None):
 
     try:
         print(f"💾 Initializing ChromaDB at: {chroma_path} for user {user_id}")
-        try:
-            client = chromadb.PersistentClient(path=chroma_path)
-        except Exception:
-            client = chromadb.Client(Settings(persist_directory=chroma_path))
+        
+        # Create ChromaDB client
+        client = chromadb.PersistentClient(path=chroma_path)
 
         collection_name = f"{user_id}_documents"
 
-        # get or create collection robustly depending on chromadb version
+        # Delete existing collection if it exists (to avoid duplicates)
         try:
-            collection = client.get_collection(name=collection_name)
-        except Exception:
-            try:
-                collection = client.create_collection(name=collection_name)
-            except Exception:
-                collection = client.get_or_create_collection(name=collection_name)
+            client.delete_collection(name=collection_name)
+            print(f"🗑️ Deleted existing collection: {collection_name}")
+        except:
+            pass
+
+        # Create new collection
+        collection = client.create_collection(name=collection_name)
 
         ids = []
         docs = []
@@ -299,37 +319,49 @@ def store_in_chromadb(embeddings_data, user_id, chroma_path=None):
             meta = item.get('metadata', {})
             safe_meta = {}
 
-            # Replace None with safe defaults
+            # Replace None with safe defaults and ensure all values are serializable
             for k, v in meta.items():
                 if v is None:
-                    safe_meta[k] = ""      # Convert None → empty string
-                elif isinstance(v, (bool, int, float, str, dict)):
+                    safe_meta[k] = ""
+                elif isinstance(v, (bool, int, float, str)):
                     safe_meta[k] = v
                 else:
-                    safe_meta[k] = str(v)  # fallback: string conversion
+                    safe_meta[k] = str(v)
 
             # Build chunk_id safely
             filename = safe_meta.get("filename", "doc")
             page = safe_meta.get("page_number", 0)
             chunk_idx = safe_meta.get("chunk_index", i)
 
-            chunk_id = f"{filename}_p{page}_c{chunk_idx}"
+            chunk_id = f"{filename}_p{page}_c{chunk_idx}_{i}"  # Added index to ensure uniqueness
 
             ids.append(chunk_id)
             docs.append(item.get('text', item.get('content', '')))
             metadatas.append(safe_meta)
             embeddings.append(item.get('embedding'))
 
-        try:
-            client.persist()
-        except Exception:
-            pass
+        # Add to collection in batches
+        batch_size = 100
+        for i in range(0, len(ids), batch_size):
+            batch_ids = ids[i:i+batch_size]
+            batch_docs = docs[i:i+batch_size]
+            batch_metas = metadatas[i:i+batch_size]
+            batch_embeds = embeddings[i:i+batch_size]
+            
+            collection.add(
+                ids=batch_ids,
+                documents=batch_docs,
+                metadatas=batch_metas,
+                embeddings=batch_embeds
+            )
 
         print(f"✅ Successfully stored {len(ids)} embeddings in ChromaDB (collection: {collection_name})")
         return {'success': True, 'stored_count': len(ids), 'collection_name': collection_name}
 
     except Exception as e:
         print(f"❌ Error storing in ChromaDB for user {user_id}: {e}")
+        import traceback
+        traceback.print_exc()
         return {'success': False, 'stored_count': 0, 'collection_name': None, 'error': str(e)}
 
 # ============================================================
@@ -401,7 +433,7 @@ def process_rag_pipeline(user_id):
         storage_result = store_in_chromadb(embeddings_data, user_id, chroma_path=chroma_path)
 
         if not storage_result or not storage_result.get('success'):
-            result['error'] = 'Failed to store embeddings in ChromaDB'
+            result['error'] = storage_result.get('error', 'Unknown error')
             result['message'] = 'ChromaDB storage failed'
             return result
 
@@ -428,6 +460,8 @@ def process_rag_pipeline(user_id):
         result['error'] = str(e)
         result['message'] = 'Pipeline failed with exception'
         print(f"\n❌ Pipeline failed: {str(e)}")
+        import traceback
+        traceback.print_exc()
         return result
 
 # ============================================================
@@ -435,8 +469,10 @@ def process_rag_pipeline(user_id):
 # ============================================================
 
 def query_documents(user_id, query, model_name="phi-3", top_k=5, temperature=0.7, max_tokens=256):
+    """
+    Query the RAG system to get answers based on stored documents.
+    """
     start_time = time.time()
-
     result = {
         'success': False,
         'query': query,
@@ -454,37 +490,43 @@ def query_documents(user_id, query, model_name="phi-3", top_k=5, temperature=0.7
         print(f"Model: {model_name}")
         print(f"Top-K: {top_k}")
 
+        # Validate input
         if not query or not query.strip():
-            result['error'] = 'Query cannot be empty'
+            result['error'] = 'Query cannot be empty.'
             return result
-
+        
         if len(query) > MAX_QUERY_LENGTH:
-            result['error'] = f'Query too long. Maximum {MAX_QUERY_LENGTH} characters'
+            result['error'] = f'Query too long. Maximum {MAX_QUERY_LENGTH} characters allowed.'
             return result
-
+        
         if model_name not in AVAILABLE_MODELS:
             result['error'] = f'Invalid model. Choose from: {list(AVAILABLE_MODELS.keys())}'
             return result
 
-        # Load user's collection from user-specific chroma directory
-        print("\n[1/6] Loading user collection from ChromaDB...")
+        # Locate user's ChromaDB
+        chroma_path = os.path.join(os.getcwd(), "user_data", user_id, "chromadb")
+        collection_name = f"{user_id}_documents"
+        print(f"📂 Using ChromaDB path: {chroma_path}")
+        print(f"📚 Collection name: {collection_name}")
+
+        # Load Chroma collection
         try:
-            chroma_path = os.path.join(os.getcwd(), "user_data", user_id, "chromadb")
             client = chromadb.PersistentClient(path=chroma_path)
-            collection_name = f"{user_id}_documents"
             collection = client.get_collection(name=collection_name)
-            print(f"✅ Collection loaded: {collection_name}")
+            print(f"✅ Loaded collection: {collection_name}")
         except Exception as e:
-            result['error'] = f'No documents found for user {user_id}. Please upload PDFs using /rag endpoint first.'
+            msg = f"No documents found for user {user_id}. Please run /rag first."
+            print(f"⚠️ {msg} | Error: {e}")
+            result['error'] = msg
             return result
 
-        # Generate query embedding
+        # Create query embedding
         print("\n[2/6] Generating query embedding...")
         embedding_model = load_embedding_model()
         query_embedding = embedding_model.encode(query).tolist()
-        print(f"✅ Query embedded (384 dimensions)")
+        print(f"✅ Query embedded successfully")
 
-        # Search
+        # Search Chroma for top matches
         print(f"\n[3/6] Searching for top {top_k} relevant chunks...")
         search_results = collection.query(
             query_embeddings=[query_embedding],
@@ -492,16 +534,24 @@ def query_documents(user_id, query, model_name="phi-3", top_k=5, temperature=0.7
             include=["documents", "metadatas", "distances"]
         )
 
-        documents = search_results['documents'][0]
-        metadatas = search_results['metadatas'][0]
-        distances = search_results['distances'][0]
+        # Handle empty or invalid results
+        if not search_results or not search_results.get("documents") or not search_results["documents"][0]:
+            msg = f"No relevant chunks found for user {user_id}."
+            print(f"⚠️ {msg}")
+            result['error'] = msg
+            return result
+
+        documents = search_results["documents"][0]
+        metadatas = search_results["metadatas"][0]
+        distances = search_results["distances"][0]
+
+        if not documents:
+            result['error'] = 'No relevant documents found.'
+            return result
 
         print(f"✅ Found {len(documents)} chunks")
 
-        if not documents:
-            result['error'] = 'No relevant information found in your documents'
-            return result
-
+        # Filter relevant results
         relevant_docs = []
         relevant_metas = []
         relevant_distances = []
@@ -513,42 +563,40 @@ def query_documents(user_id, query, model_name="phi-3", top_k=5, temperature=0.7
                 relevant_distances.append(dist)
 
         if not relevant_docs:
-            result['error'] = 'No sufficiently relevant information found (all results below confidence threshold)'
+            result['error'] = 'No sufficiently relevant chunks found below threshold.'
             return result
 
-        print(f"✅ {len(relevant_docs)} chunks passed relevance threshold")
+        print(f"✅ {len(relevant_docs)} chunks passed relevance filter")
 
-        # Build context
-        print("\n[4/6] Building context from retrieved chunks...")
+        # Build context for LLM
+        print("\n[4/6] Building context...")
         context_parts = []
         sources = []
 
         for i, (doc, meta, dist) in enumerate(zip(relevant_docs, relevant_metas, relevant_distances)):
-            context_parts.append(
-                f"[Source {i+1}: {meta.get('filename','unknown')}, Page {meta.get('page_number',0)}]\n{doc}"
-            )
             similarity_score = round(1 - (dist / 2), 2)
+            context_parts.append(
+                f"[Source {i+1}: {meta.get('filename', 'Unknown')}, Page {meta.get('page_number', '?')}]\n{doc}"
+            )
             sources.append({
-                'filename': meta.get('filename','unknown'),
-                'page_number': meta.get('page_number',0),
-                'chunk_index': meta.get('chunk_index', 0),
-                'similarity': similarity_score,
-                'text_preview': doc[:150] + "..." if len(doc) > 150 else doc
+                "filename": meta.get("filename", "Unknown"),
+                "page_number": meta.get("page_number", "?"),
+                "chunk_index": meta.get("chunk_index", i),
+                "similarity": similarity_score,
+                "text_preview": (doc[:150] + "...") if len(doc) > 150 else doc
             })
 
         context = "\n\n".join(context_parts)
-        print(f"✅ Context built from {len(relevant_docs)} chunks")
+        print(f"✅ Context built with {len(relevant_docs)} chunks")
 
-        # Prompt
+        # Create LLM prompt
         print("\n[5/6] Generating answer with LLM...")
         prompt = f"""You are a helpful assistant that answers questions based ONLY on the provided context.
 
-IMPORTANT RULES:
-1. Answer ONLY based on the context below
-2. If the answer is not in the context, say "I don't have enough information to answer this question based on the provided documents."
-3. Do not use your own knowledge or make assumptions
-4. Be concise and direct
-5. If you reference information, mention which source it came from
+Rules:
+1. Use only the context below.
+2. If the answer is not in the context, say: "I don't have enough information to answer this question based on the provided documents."
+3. Be concise and cite sources when possible.
 
 Context:
 {context}
@@ -557,38 +605,46 @@ Question: {query}
 
 Answer:"""
 
-        # Load LLM
+        # Load model and generate
         model, tokenizer = load_llm_model(model_name)
-        inputs = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=3072)
+        inputs = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=1024, padding=True)  # Reduced from 2048
 
         outputs = model.generate(
             **inputs,
             max_new_tokens=max_tokens,
             temperature=temperature,
             do_sample=True if temperature > 0 else False,
-            pad_token_id=tokenizer.eos_token_id
+            pad_token_id=tokenizer.pad_token_id,
+            eos_token_id=tokenizer.eos_token_id
         )
 
         full_response = tokenizer.decode(outputs[0], skip_special_tokens=True)
-        answer = full_response.split("Answer:")[-1].strip()
+        
+        # Extract answer after "Answer:"
+        if "Answer:" in full_response:
+            answer = full_response.split("Answer:")[-1].strip()
+        else:
+            answer = full_response.strip()
 
-        print(f"✅ Answer generated")
+        print(f"✅ LLM response generated")
 
+        # Collect metadata
         end_time = time.time()
         response_time = round(end_time - start_time, 2)
 
-        result['success'] = True
-        result['answer'] = answer
-        result['sources'] = sources
-        result['metadata'] = {
-            'model_used': model_name,
-            'model_info': AVAILABLE_MODELS[model_name],
-            'chunks_retrieved': len(documents),
-            'chunks_used': len(relevant_docs),
-            'response_time_seconds': response_time,
-            'has_sufficient_context': len(relevant_docs) >= 2,
-            'top_similarity': sources[0]['similarity'] if sources else 0
-        }
+        result.update({
+            "success": True,
+            "answer": answer,
+            "sources": sources,
+            "metadata": {
+                "model_used": model_name,
+                "model_info": AVAILABLE_MODELS[model_name],
+                "chunks_retrieved": len(documents),
+                "chunks_used": len(relevant_docs),
+                "response_time_seconds": response_time,
+                "top_similarity": sources[0]['similarity'] if sources else 0
+            }
+        })
 
         print("\n" + "=" * 60)
         print("✅ QUERY COMPLETED SUCCESSFULLY!")
@@ -600,21 +656,16 @@ Answer:"""
         return result
 
     except Exception as e:
-        result['error'] = str(e)
         print(f"\n❌ Query failed: {str(e)}")
+        import traceback
+        traceback.print_exc()
+        result['error'] = str(e)
         return result
+
 
 # ============================================================
 # TESTING
 # ============================================================
 if __name__ == "__main__":
     init_user_db()
-    user_id = "user123"
-    print("Running complete RAG pipeline (local test)...")
-    result = process_rag_pipeline(user_id)
-    if result['success']:
-        print(f"\n✅ Success! {result['message']}")
-        print(f"Details: {result['details']}")
-    else:
-        print(f"\n❌ Failed! {result['message']}")
-        print(f"Error: {result['error']}")
+    print("✅ RAG Pipeline module loaded successfully")

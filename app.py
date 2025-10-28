@@ -1,5 +1,8 @@
 # app.py
 import os
+"""
+remove uuid from here
+"""
 import uuid
 from flask import Flask, request, jsonify
 from werkzeug.utils import secure_filename
@@ -48,6 +51,11 @@ def home():
 @app.route("/register", methods=["POST"])
 def register_api():
     try:
+        """
+        -> why taking prefered_model in register, does not makes sense
+        -> if someone does not gives email in the payload, what will happen? check logically
+        -> if get_user_by_email is returning None it means, user is not registered, this case must be handeled 
+        """
         data = request.get_json() or {}
         username = data.get("username", "")
         email = data.get("email")

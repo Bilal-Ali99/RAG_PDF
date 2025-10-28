@@ -3,3 +3,4 @@ venv/
 .vscode
 user_data/
 users.db
+.venv/

@@ -35,6 +35,9 @@ def init_user_db():
     print("✅ User database initialized")
 
 def register_user(name=None, email=None, preferred_model="phi-3"):
+    """
+    -> if user is already registered then it will be checked through get_user_by_email function not this function, exception will not be raised here at any instance
+    """
     user_id = str(uuid.uuid4().hex[:8])  # short 8-char id
     created_at = datetime.now().isoformat()
 
@@ -63,6 +66,9 @@ def register_user(name=None, email=None, preferred_model="phi-3"):
     }
 
 def get_user_by_email(email):
+    """
+    -> "if not email" should not be here, logically incorrect
+    """
     if not email:
         return None
     
